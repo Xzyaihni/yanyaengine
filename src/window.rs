@@ -310,7 +310,10 @@ impl<App, T: Clone> RenderInfo<App, T>
 
         let dimensions = Self::surface_size_associated(&surface);
 
-        eprintln!("framebuffer format: {image_format:?}");
+        if info.enable_validation
+        {
+            eprintln!("framebuffer format: {image_format:?}");
+        }
 
         let (swapchain, images) = Swapchain::new(
             device.clone(),
@@ -591,7 +594,8 @@ pub struct GraphicsInfo<App, T>
     pub device: Arc<Device>,
     pub pipeline_infos: Vec<PipelineCreateInfo>,
     pub queues: Vec<Arc<Queue>>,
-    pub rendering: Rendering<App, T>
+    pub rendering: Rendering<App, T>,
+    pub enable_validation: bool
 }
 
 pub type ThisCommandBufferAllocator = Arc<dyn CommandBufferAllocator + 'static>;
@@ -671,10 +675,24 @@ impl<UserApp: YanyaApp + 'static, T: Clone> InfoInit<UserApp, T>
         let library = VulkanLibrary::new().expect("nyo vulkan? ;-;");
 
         let enabled_extensions = Surface::required_extensions(&event_loop).expect("cant get required extensions");
+
+        let (enabled_layers, enabled_validation_features) = if self.options.enable_validation
+        {
+            eprintln!("vulkan validation enabled");
+
+            (vec!["VK_LAYER_KHRONOS_validation".to_owned()], Vec::new())
+        } else
+        {
+            (Vec::new(), Vec::new())
+        };
+
         let instance = Instance::new(
             library,
             InstanceCreateInfo{
+                engine_name: Some("yanyaengine".to_owned()),
                 enabled_extensions,
+                enabled_validation_features,
+                enabled_layers,
                 ..Default::default()
             }
         ).expect("cant create vulkan instance..");
@@ -685,6 +703,11 @@ impl<UserApp: YanyaApp + 'static, T: Clone> InfoInit<UserApp, T>
             .unwrap();
 
         let (physical_device, (device, queues)) = create_device(surface.clone(), instance);
+
+        if self.options.enable_validation
+        {
+            eprintln!("using {}", physical_device.properties().device_name);
+        }
 
         let pipeline_infos = self.shaders.into_iter().enumerate().map(|(index, shader_item)|
         {
@@ -721,7 +744,8 @@ impl<UserApp: YanyaApp + 'static, T: Clone> InfoInit<UserApp, T>
             device,
             pipeline_infos,
             queues: queues.collect(),
-            rendering: self.rendering
+            rendering: self.rendering,
+            enable_validation: self.options.enable_validation
         };
 
         let available_present_modes = info.physical_device
@@ -846,8 +870,6 @@ fn create_device(
     };
 
     let (physical_device, queue_family_index) = get_physical(surface, instance, &device_extensions);
-
-    eprintln!("using {}", physical_device.properties().device_name);
 
     (physical_device.clone(), Device::new(
         physical_device,
@@ -1097,20 +1119,19 @@ fn handle_redraw<UserApp: YanyaApp + 'static>(
         info.window_resized = false;
     }
 
-    let acquired =
-        match swapchain::acquire_next_image(info.render_info.swapchain.clone(), None)
+    let acquired = match swapchain::acquire_next_image(info.render_info.swapchain.clone(), None)
+    {
+        Ok(x) => Some(x),
+        Err(Validated::Error(VulkanError::OutOfDate)) =>
         {
-            Ok(x) => Some(x),
-            Err(Validated::Error(VulkanError::OutOfDate)) =>
-            {
-                None
-            },
-            Err(err) =>
-            {
-                eprintln!("error getting next image: {}", format_vulkan_error(err));
-                return false;
-            }
-        };
+            None
+        },
+        Err(err) =>
+        {
+            eprintln!("error getting next image: {}", format_vulkan_error(err));
+            return false;
+        }
+    };
 
     if let Some((image_index, suboptimal, acquire_future)) = acquired
     {
@@ -1142,8 +1163,7 @@ fn handle_redraw<UserApp: YanyaApp + 'static>(
             return true;
         }
 
-        let run_frame_info = RunFrameInfo
-        {
+        let run_frame_info = RunFrameInfo{
             engine: info.engine.as_mut().unwrap(),
             builder,
             image_index: image_index as usize,
@@ -1297,13 +1317,11 @@ fn execute_builder(
 
     fence.take();
 
-    let current_fence = acquire_future
-        .then_execute(queue.clone(), command_buffer)
-        .unwrap()
-        .then_swapchain_present(
-            queue,
-            SwapchainPresentInfo::swapchain_image_index(swapchain, image_index)
-        ).then_signal_fence_and_flush();
+    let execute_future = acquire_future.then_execute(queue.clone(), command_buffer).unwrap();
+
+    let present_future = execute_future.then_swapchain_present(queue, SwapchainPresentInfo::swapchain_image_index(swapchain, image_index));
+
+    let current_fence = present_future.then_signal_fence_and_flush();
 
     let mut recreate_swapchain = false;
     *fence = match current_fence

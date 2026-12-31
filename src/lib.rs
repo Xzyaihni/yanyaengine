@@ -161,7 +161,8 @@ where
 #[derive(Default)]
 pub struct AppOptions
 {
-    assets_paths: AssetsPaths
+    assets_paths: AssetsPaths,
+    enable_validation: bool
 }
 
 #[derive(Default)]
@@ -443,6 +444,13 @@ impl<UserApp: YanyaApp + 'static, T> AppBuilder<UserApp, T>
     pub fn with_models_path<P: Into<PathBuf>>(mut self, path: P) -> Self
     {
         self.options.assets_paths.models = Some(path.into());
+
+        self
+    }
+
+    pub fn with_set_validation(mut self, enable_validation: bool) -> Self
+    {
+        self.options.enable_validation = enable_validation;
 
         self
     }
